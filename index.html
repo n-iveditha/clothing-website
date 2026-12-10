@@ -229,7 +229,6 @@
   let frameSources = [];
   let FRAME_COUNT = 0;
   const framePath = i => frameSources[i];
-  const SMOOTH = 0.085;        // lower = silkier / more lag (0.05–0.2)
   const MOUSE_SMOOTH = 0.06;
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -242,12 +241,149 @@
   const outro = $("outro"), outroBg = $("outroBg");
 
   /* ================= PRELOAD ================= */
-  const MAX_CONCURRENT_LOADS = 8;
-  let images = [];
+  const MAX_CONCURRENT_LOADS = 2;
+  const FRAME_DECODER_WORKERS = 2;
+  const MAX_DECODED_MEMORY_BYTES = 160 * 1024 * 1024;
+  const MAX_CACHED_FRAMES = 24;
+  const FRAME_NOT_REQUESTED = 0, FRAME_QUEUED = 1, FRAME_LOADING = 2;
+  const FRAME_READY = 3, FRAME_FAILED = 4;
+  let decodedFrames = [];
+  let loadingImages = [];
+  let frameStates = new Uint8Array(0);
+  let readyFrames = new Set();
+  let loadingFrames = new Set();
+  let frameWorkers = [];
+  let frameWorkerScriptUrl = null;
   let loadQueue = [];
-  let settled = 0, activeLoads = 0, priorityFrame = 0, scrollDirection = 1;
+  let activeLoads = 0, priorityFrame = 0, scrollDirection = 1;
+  let prefetchAhead = 16, prefetchBehind = 7, preloadCapacity = MAX_CACHED_FRAMES, startupFrames = [];
+  let frameLoopPending = false, firstFrameReady = false;
+  let decodeGeneration = 0;
+  let sceneTop = 0, sceneScrollRange = 1, outroDocumentTop = 0, outroHeight = 0;
+  let lastRenderedProgress = -1, lastRenderedMouseX = NaN, lastRenderedMouseY = NaN;
+  let lastRenderedScrollTop = -1;
   let resolveFirstReady;
   const firstReady = new Promise(res => { resolveFirstReady = res; });
+
+  function configurePreloadWindow() {
+    const coverWidth = Math.max(canvas.width, canvas.height * 16 / 9);
+    const coverHeight = Math.max(canvas.height, canvas.width * 9 / 16);
+    const bytesPerFrame = Math.max(1, coverWidth * coverHeight * 4);
+    const capacity = Math.max(5, Math.min(
+      MAX_CACHED_FRAMES,
+      Math.floor(MAX_DECODED_MEMORY_BYTES / bytesPerFrame)
+    ));
+    preloadCapacity = capacity;
+    prefetchAhead = Math.min(16, capacity - 2);
+    prefetchBehind = capacity - prefetchAhead - 1;
+  }
+
+  function buildStartupFrames() {
+    startupFrames = [];
+    for (let offset = 0; offset <= prefetchAhead && startupFrames.length < 6; offset++) {
+      const index = priorityFrame + offset * scrollDirection;
+      if (index >= 0 && index < FRAME_COUNT) startupFrames.push(index);
+    }
+    for (let offset = 1; offset <= prefetchBehind && startupFrames.length < 6; offset++) {
+      const index = priorityFrame - offset * scrollDirection;
+      if (index >= 0 && index < FRAME_COUNT) startupFrames.push(index);
+    }
+  }
+
+  function resetLoadingFrame(index) {
+    if (frameStates[index] !== FRAME_LOADING) return;
+    const image = loadingImages[index];
+    if (image) {
+      image.onload = null;
+      image.onerror = null;
+      image.src = "data:,";
+    }
+    loadingImages[index] = null;
+    loadingFrames.delete(index);
+    activeLoads--;
+    frameStates[index] = FRAME_NOT_REQUESTED;
+    if (isInPreloadWindow(index)) queueFrame(index);
+  }
+
+  function handleWorkerMessage(worker, data) {
+    worker.busy = false;
+    worker.frameIndex = -1;
+    if (data.generation !== decodeGeneration) {
+      if (data.bitmap) data.bitmap.close();
+      resetLoadingFrame(data.index);
+    } else if (data.error) {
+      handleFrameFailure(data.index, new Error(data.error));
+    } else {
+      handleFrameReady(data.index, data.bitmap);
+    }
+    pumpFrameQueue();
+  }
+
+  function handleWorkerError(worker, error) {
+    console.error("Frame decoder worker failed; falling back to image decoding.", error);
+    const index = worker.frameIndex;
+    worker.terminate();
+    worker.busy = false;
+    worker.frameIndex = -1;
+    frameWorkers = frameWorkers.filter(candidate => candidate !== worker);
+    if (index >= 0) resetLoadingFrame(index);
+    pumpFrameQueue();
+  }
+
+  function createFrameWorker() {
+    const worker = new Worker(frameWorkerScriptUrl);
+    worker.busy = false;
+    worker.frameIndex = -1;
+    worker.onmessage = event => handleWorkerMessage(worker, event.data);
+    worker.onerror = event => {
+      event.preventDefault();
+      handleWorkerError(worker, new Error(event.message || "Unknown worker error."));
+    };
+    return worker;
+  }
+
+  function restartFrameWorker(worker) {
+    const index = worker.frameIndex;
+    worker.terminate();
+    frameWorkers = frameWorkers.filter(candidate => candidate !== worker);
+    worker.busy = false;
+    worker.frameIndex = -1;
+    if (index >= 0 && frameStates[index] === FRAME_LOADING) {
+      loadingFrames.delete(index);
+      activeLoads--;
+      frameStates[index] = FRAME_NOT_REQUESTED;
+      if (isInPreloadWindow(index)) queueFrame(index);
+    }
+    try {
+      frameWorkers.push(createFrameWorker());
+    } catch (error) {
+      console.error("Could not restart a frame decoder worker.", error);
+    }
+  }
+
+  function cancelStaleWorkerLoads() {
+    for (const worker of [...frameWorkers]) {
+      if (worker.busy && !isInPreloadWindow(worker.frameIndex)) {
+        restartFrameWorker(worker);
+      }
+    }
+  }
+
+  function setupFrameWorkers(projectUrl) {
+    if (typeof Worker !== "function" || typeof createImageBitmap !== "function") return;
+    try {
+      frameWorkerScriptUrl = new URL("frame-decoder.js", projectUrl);
+      frameWorkers = [];
+      for (let count = 0; count < FRAME_DECODER_WORKERS; count++) {
+        frameWorkers.push(createFrameWorker());
+      }
+    } catch (error) {
+      for (const worker of frameWorkers) worker.terminate();
+      frameWorkers = [];
+      frameWorkerScriptUrl = null;
+      console.error("Could not start frame decoder workers; falling back to image decoding.", error);
+    }
+  }
 
   async function discoverFrames() {
     const projectUrl = new URL(".", document.baseURI);
@@ -269,12 +405,18 @@
       return imageUrl.href;
     });
     FRAME_COUNT = frameSources.length;
-    images = Array.from({ length: FRAME_COUNT }, () => new Image());
-    loadQueue = Array.from({ length: FRAME_COUNT }, (_, index) => index);
-    settled = 0;
+    decodedFrames = new Array(FRAME_COUNT).fill(null);
+    loadingImages = new Array(FRAME_COUNT).fill(null);
+    frameStates = new Uint8Array(FRAME_COUNT);
+    readyFrames = new Set();
+    loadingFrames = new Set();
+    frameWorkers = [];
+    loadQueue = [];
     activeLoads = 0;
-    priorityFrame = 0;
+    priorityFrame = Math.round(sceneProgress() * (FRAME_COUNT - 1));
     scrollDirection = 1;
+    buildStartupFrames();
+    setupFrameWorkers(projectUrl);
 
     for (const image of document.querySelectorAll(".card img[data-frame-position]")) {
       const position = Math.min(1, Math.max(0, Number(image.dataset.framePosition)));
@@ -282,78 +424,274 @@
     }
     outroBg.style.backgroundImage = `url("${framePath(FRAME_COUNT - 1)}")`;
 
-    pumpFrameQueue();
-    setTimeout(() => $("loader").classList.add("done"), 4000);
+    updateFrameWindow();
   }
 
   function updateLoadProgress() {
-    const pct = Math.round((settled / FRAME_COUNT) * 100);
+    const loader = $("loader");
+    if (loader.classList.contains("done")) return;
+    const completed = startupFrames.filter(index =>
+      frameStates[index] === FRAME_READY || frameStates[index] === FRAME_FAILED
+    ).length;
+    const pct = startupFrames.length ? Math.round((completed / startupFrames.length) * 100) : 0;
     $("loadPct").textContent = pct + "%";
     $("loadFill").style.width = pct + "%";
-    if (settled === FRAME_COUNT) $("loader").classList.add("done");
+    if (completed === startupFrames.length) loader.classList.add("done");
   }
 
-  function pumpFrameQueue() {
+  function isInPreloadWindow(index) {
+    const offset = (index - priorityFrame) * scrollDirection;
+    return offset >= -prefetchBehind && offset <= prefetchAhead;
+  }
+
+  function queueFrame(index) {
+    if (index < 0 || index >= FRAME_COUNT || frameStates[index] !== FRAME_NOT_REQUESTED) return;
+    frameStates[index] = FRAME_QUEUED;
+    loadQueue.push(index);
+  }
+
+  function releaseFrame(index) {
+    const frame = decodedFrames[index];
+    if (!frame || frameStates[index] !== FRAME_READY) return;
+    if (typeof frame.close === "function") frame.close();
+    else {
+      frame.onload = null;
+      frame.onerror = null;
+      frame.src = "data:,";
+    }
+    loadingImages[index] = null;
+    frameStates[index] = FRAME_NOT_REQUESTED;
+    readyFrames.delete(index);
+  }
+
+  function trimReadyFrames() {
+    while (readyFrames.size > preloadCapacity) {
+      let farthestIndex = -1;
+      let farthestDistance = -1;
+      let farthestDirection = 0;
+      for (const index of readyFrames) {
+        const distance = Math.abs(index - priorityFrame);
+        const direction = (index - priorityFrame) * scrollDirection;
+        if (distance > farthestDistance ||
+            (distance === farthestDistance && direction < farthestDirection)) {
+          farthestIndex = index;
+          farthestDistance = distance;
+          farthestDirection = direction;
+        }
+      }
+      if (farthestIndex < 0) break;
+      releaseFrame(farthestIndex);
+    }
+  }
+
+  function cancelFrameLoad(index) {
+    const image = loadingImages[index];
+    if (!image || frameStates[index] !== FRAME_LOADING) return;
+    image.onload = null;
+    image.onerror = null;
+    image.src = "data:,";
+    loadingImages[index] = null;
+    frameStates[index] = FRAME_NOT_REQUESTED;
+    loadingFrames.delete(index);
+    activeLoads--;
+  }
+
+  function updateFrameWindow() {
+    loadQueue = loadQueue.filter(index => {
+      if (frameStates[index] !== FRAME_QUEUED) return false;
+      if (isInPreloadWindow(index)) return true;
+      frameStates[index] = FRAME_NOT_REQUESTED;
+      return false;
+    });
+
+    for (let offset = -prefetchBehind; offset <= prefetchAhead; offset++) {
+      queueFrame(priorityFrame + offset * scrollDirection);
+    }
     loadQueue.sort((a, b) =>
       Math.abs(a - priorityFrame) - Math.abs(b - priorityFrame) ||
       (a - b) * scrollDirection
     );
+    trimReadyFrames();
+    pumpFrameQueue();
+  }
+
+  function createDecodedFrame(image) {
+    if (typeof createImageBitmap !== "function") return image.decode().then(() => image);
+    const scale = Math.min(1, Math.max(
+      canvas.width / image.naturalWidth,
+      canvas.height / image.naturalHeight
+    ));
+    if (scale === 1) return createImageBitmap(image);
+    return createImageBitmap(image, {
+      resizeWidth: Math.max(1, Math.round(image.naturalWidth * scale)),
+      resizeHeight: Math.max(1, Math.round(image.naturalHeight * scale)),
+      resizeQuality: "high"
+    });
+  }
+
+  function handleFrameFailure(index, error, image = null) {
+    if (frameStates[index] !== FRAME_LOADING || (image && loadingImages[index] !== image)) return;
+    activeLoads--;
+    loadingFrames.delete(index);
+    if (image) {
+      image.onload = null;
+      image.onerror = null;
+      image.src = "data:,";
+    }
+    loadingImages[index] = null;
+    decodedFrames[index] = null;
+    frameStates[index] = FRAME_FAILED;
+    console.error(`Unable to load animation frame: ${framePath(index)}`, error);
+    if (!firstFrameReady) {
+      firstFrameReady = true;
+      resolveFirstReady();
+    }
+    updateLoadProgress();
+    requestFrameLoop();
+    pumpFrameQueue();
+  }
+
+  function handleFrameReady(index, frame) {
+    if (frameStates[index] !== FRAME_LOADING) {
+      if (typeof frame.close === "function") frame.close();
+      return;
+    }
+    activeLoads--;
+    loadingFrames.delete(index);
+    const image = loadingImages[index];
+    if (image) {
+      image.onload = null;
+      image.onerror = null;
+      if (frame !== image) image.src = "data:,";
+    }
+    loadingImages[index] = null;
+    decodedFrames[index] = frame;
+    frameStates[index] = FRAME_READY;
+    readyFrames.add(index);
+    trimReadyFrames();
+    if (!firstFrameReady) {
+      firstFrameReady = true;
+      resolveFirstReady();
+    }
+    updateLoadProgress();
+    requestFrameLoop();
+    pumpFrameQueue();
+  }
+
+  function pumpFrameQueue() {
+    if (frameWorkers.length) {
+      for (const worker of frameWorkers) {
+        if (worker.busy) continue;
+        let index = -1;
+        while (loadQueue.length && index < 0) {
+          const next = loadQueue.shift();
+          if (frameStates[next] === FRAME_QUEUED) index = next;
+        }
+        if (index < 0) break;
+        frameStates[index] = FRAME_LOADING;
+        loadingFrames.add(index);
+        activeLoads++;
+        worker.busy = true;
+        worker.frameIndex = index;
+        try {
+          worker.postMessage({
+            index,
+            url: framePath(index),
+            width: canvas.width,
+            height: canvas.height,
+            generation: decodeGeneration
+          });
+        } catch (error) {
+          handleWorkerError(worker, error);
+        }
+      }
+      return;
+    }
+
     while (activeLoads < MAX_CONCURRENT_LOADS && loadQueue.length) {
       const index = loadQueue.shift();
-      const img = images[index];
+      if (frameStates[index] !== FRAME_QUEUED) continue;
+      const img = new Image();
       activeLoads++;
+      frameStates[index] = FRAME_LOADING;
+      loadingImages[index] = img;
+      loadingFrames.add(index);
       img.decoding = "async";
-      img.onload = () => {
-        activeLoads--;
-        settled++;
-        if (index === 0) resolveFirstReady();
-        updateLoadProgress();
-        pumpFrameQueue();
-      };
-      img.onerror = () => {
-        activeLoads--;
-        settled++;
-        console.error(`Unable to load animation frame: ${framePath(index)}`);
-        if (index === 0) resolveFirstReady();
-        updateLoadProgress();
-        pumpFrameQueue();
-      };
+      img.onload = () => createDecodedFrame(img).then(
+        frame => handleFrameReady(index, frame),
+        error => handleFrameFailure(index, error, img)
+      );
+      img.onerror = () => handleFrameFailure(index, new Error("Image request failed."), img);
       img.src = framePath(index);
     }
   }
 
   function prioritizeFrame(index) {
     if (index === priorityFrame) return;
+    const jump = Math.abs(index - priorityFrame);
     scrollDirection = index > priorityFrame ? 1 : -1;
     priorityFrame = index;
-    pumpFrameQueue();
+    if (jump > Math.max(64, MAX_CACHED_FRAMES * 4)) cancelStaleWorkerLoads();
+    if (!$("loader").classList.contains("done")) {
+      buildStartupFrames();
+      updateLoadProgress();
+    }
+    updateFrameWindow();
   }
 
-  // Nearest frame that has finished loading (so scrubbing never shows a blank)
-  function nearestLoaded(i) {
-    for (let d = 0; d < FRAME_COUNT; d++) {
-      const a = images[i - d], b = images[i + d];
-      if (a && a.complete && a.naturalWidth) return a;
-      if (b && b.complete && b.naturalWidth) return b;
+  function nearestLoaded(index) {
+    let nearestIndex = -1;
+    let nearestDistance = Infinity;
+    let nearestDirection = -Infinity;
+    for (const candidate of readyFrames) {
+      const distance = Math.abs(candidate - index);
+      const direction = (candidate - index) * scrollDirection;
+      if (distance < nearestDistance ||
+          (distance === nearestDistance && direction > nearestDirection)) {
+        nearestIndex = candidate;
+        nearestDistance = distance;
+        nearestDirection = direction;
+      }
     }
-    return null;
+    return nearestIndex < 0
+      ? null
+      : { index: nearestIndex, image: decodedFrames[nearestIndex] };
   }
 
   /* ================= CANVAS SIZING ================= */
   let W = 0, H = 0, DPR = 1;
   function resize() {
+    const previousWidth = canvas.width, previousHeight = canvas.height;
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     W = innerWidth; H = innerHeight;
     canvas.width = Math.round(W * DPR);
     canvas.height = Math.round(H * DPR);
+    if (FRAME_COUNT && (canvas.width !== previousWidth || canvas.height !== previousHeight)) {
+      decodeGeneration++;
+      for (const index of [...loadingFrames]) cancelFrameLoad(index);
+      for (const index of [...readyFrames]) releaseFrame(index);
+    }
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.imageSmoothingQuality = "high";
+    configurePreloadWindow();
+    sceneTop = scene.getBoundingClientRect().top + scrollY;
+    sceneScrollRange = Math.max(1, scene.offsetHeight - H);
+    for (const card of cards) {
+      const rect = card.getBoundingClientRect();
+      card._documentTop = rect.top + scrollY - (card._ty || 0);
+      card._documentHeight = rect.height;
+    }
+    const outroRect = outro.getBoundingClientRect();
+    outroDocumentTop = outroRect.top + scrollY;
+    outroHeight = outroRect.height;
     lastDrawn = -1;
+    lastRenderedProgress = -1;
+    lastRenderedScrollTop = -1;
   }
 
   // object-fit: cover
   function drawCover(img) {
-    const ir = img.naturalWidth / img.naturalHeight, cr = W / H;
+    const ir = img.width / img.height, cr = W / H;
     let dw, dh;
     if (ir > cr) { dh = H; dw = H * ir; } else { dw = W; dh = W / ir; }
     ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
@@ -364,22 +702,36 @@
   let mouseX = 0, mouseY = 0, mx = 0, my = 0;
 
   function sceneProgress() {
-    const r = scene.getBoundingClientRect();
-    const total = r.height - innerHeight;
-    return Math.min(1, Math.max(0, -r.top / total));
+    return Math.min(1, Math.max(0, (scrollY - sceneTop) / sceneScrollRange));
+  }
+  function requestFrameLoop() {
+    if (frameLoopPending) return;
+    frameLoopPending = true;
+    requestAnimationFrame(tick);
   }
   addEventListener("scroll", () => {
     target = sceneProgress();
     if (FRAME_COUNT) prioritizeFrame(Math.round(target * (FRAME_COUNT - 1)));
+    requestFrameLoop();
   }, { passive: true });
   addEventListener("pointermove", e => {
     mouseX = (e.clientX / innerWidth) * 2 - 1;
     mouseY = (e.clientY / innerHeight) * 2 - 1;
+    requestFrameLoop();
   }, { passive: true });
   addEventListener("resize", () => {
     resize();
     target = sceneProgress();
-    if (FRAME_COUNT) prioritizeFrame(Math.round(target * (FRAME_COUNT - 1)));
+    if (FRAME_COUNT) {
+      const index = Math.round(target * (FRAME_COUNT - 1));
+      if (index === priorityFrame) updateFrameWindow();
+      else prioritizeFrame(index);
+      if (!$("loader").classList.contains("done")) {
+        buildStartupFrames();
+        updateLoadProgress();
+      }
+    }
+    requestFrameLoop();
   });
 
   /* ================= HELPERS ================= */
@@ -391,65 +743,70 @@
   /* ================= MAIN LOOP ================= */
   let lastDrawn = -1;
   function tick() {
-    // Smooth (inertial) scroll progress
-    current = reduceMotion ? target : lerp(current, target, SMOOTH);
-    if (Math.abs(target - current) < 0.0001) current = target;
+    frameLoopPending = false;
+    current = target;
     mx = lerp(mx, reduceMotion ? 0 : mouseX, MOUSE_SMOOTH);
     my = lerp(my, reduceMotion ? 0 : mouseY, MOUSE_SMOOTH);
 
     const p = current;
+    const scrollTop = scrollY;
 
-    // ---- 1. Image sequence: frame from progress ----
-    const idx = Math.min(FRAME_COUNT - 1, Math.round(p * (FRAME_COUNT - 1)));
-    if (idx !== lastDrawn) {
-      const img = nearestLoaded(idx);
-      if (img) { drawCover(img); if (img === images[idx]) lastDrawn = idx; }
+    if (FRAME_COUNT) {
+      const idx = Math.min(FRAME_COUNT - 1, Math.round(p * (FRAME_COUNT - 1)));
+      if (idx !== lastDrawn) {
+        const frame = nearestLoaded(idx);
+        if (frame && frame.index !== lastDrawn) {
+          drawCover(frame.image);
+          lastDrawn = frame.index;
+        }
+      }
     }
 
-    // ---- 2. Parallax layers (each depth moves a different amount) ----
-    // Background frames: slow push-in + gentle drift + small mouse offset
-    const zoom = 1.06 + ease(p) * 0.22;
-    layerFrames.style.transform =
-      `translate3d(${-mx * 14}px, ${p * -40 - my * 10}px, 0) scale(${zoom})`;
+    if (p !== lastRenderedProgress || mx !== lastRenderedMouseX || my !== lastRenderedMouseY) {
+      const zoom = 1.06 + ease(p) * 0.22;
+      layerFrames.style.transform =
+        `translate3d(${-mx * 14}px, ${p * -40 - my * 10}px, 0) scale(${zoom})`;
+      layerSun.style.transform = `translate3d(${-mx * 30}px, ${p * -140 - my * 20}px, 0)`;
+      layerSun.style.opacity = 1 - range(p, .6, 1) * .6;
 
-    // Sun glow: medium depth
-    layerSun.style.transform = `translate3d(${-mx * 30}px, ${p * -140 - my * 20}px, 0)`;
-    layerSun.style.opacity = 1 - range(p, .6, 1) * .6;
+      const c1 = range(p, 0, .32);
+      copy1.style.transform = `translate3d(${-mx * 50}px, ${-c1 * H * .55 - my * 30}px, 0)`;
+      copy1.style.opacity = 1 - ease(c1);
+      hint.style.opacity = 1 - range(p, 0, .06);
 
-    // Copy 1: fastest layer, rises and fades out
-    const c1 = range(p, 0, .32);
-    copy1.style.transform = `translate3d(${-mx * 50}px, ${-c1 * H * .55 - my * 30}px, 0)`;
-    copy1.style.opacity = 1 - ease(c1);
-    hint.style.opacity = 1 - range(p, 0, .06);
+      const inP = range(p, .42, .62), outP = range(p, .82, .98);
+      copy2.style.opacity = ease(inP) * (1 - ease(outP));
+      copy2.style.transform =
+        `translate3d(${-mx * 50}px, ${(1 - ease(inP)) * 120 - ease(outP) * 160 - my * 30}px, 0)`;
+      bar.style.height = (p * 100) + "%";
 
-    // Copy 2: slides up into view in the middle, then away
-    const inP = range(p, .42, .62), outP = range(p, .82, .98);
-    copy2.style.opacity = ease(inP) * (1 - ease(outP));
-    copy2.style.transform =
-      `translate3d(${-mx * 50}px, ${(1 - ease(inP)) * 120 - ease(outP) * 160 - my * 30}px, 0)`;
-
-    bar.style.height = (p * 100) + "%";
-
-    // ---- 3. Gallery cards: element + inner-image parallax ----
-    for (const card of cards) {
-      const r = card.getBoundingClientRect();
-      const top = r.top - (card._ty || 0);                   // position without our own offset
-      if (top + r.height < -300 || top > H + 300) continue;
-      const center = (top + r.height / 2 - H / 2) / H;       // ~-1..1 around viewport center
-      card._ty = center * parseFloat(card.dataset.speed) * -H;
-      card.style.transform = `translate3d(0, ${card._ty}px, 0)`;
-      const img = card.querySelector("img");
-      img.style.transform = `translate3d(0, ${center * parseFloat(img.dataset.depth) * -100}%, 0) scale(1.05)`;
+      lastRenderedProgress = p;
+      lastRenderedMouseX = mx;
+      lastRenderedMouseY = my;
     }
 
-    // ---- 4. Outro background ----
-    const or = outro.getBoundingClientRect();
-    if (or.top < H && or.bottom > 0) {
-      const o = (or.top + or.height / 2 - H / 2) / H;
-      outroBg.style.transform = `translate3d(0, ${o * -18}%, 0)`;
+    if (scrollTop !== lastRenderedScrollTop) {
+      for (const card of cards) {
+        const top = card._documentTop - scrollTop;
+        const height = card._documentHeight;
+        if (top + height < -300 || top > H + 300) continue;
+        const center = (top + height / 2 - H / 2) / H;
+        card._ty = center * parseFloat(card.dataset.speed) * -H;
+        card.style.transform = `translate3d(0, ${card._ty}px, 0)`;
+        const img = card.querySelector("img");
+        img.style.transform = `translate3d(0, ${center * parseFloat(img.dataset.depth) * -100}%, 0) scale(1.05)`;
+      }
+
+      const outroTop = outroDocumentTop - scrollTop;
+      if (outroTop < H && outroTop + outroHeight > 0) {
+        const o = (outroTop + outroHeight / 2 - H / 2) / H;
+        outroBg.style.transform = `translate3d(0, ${o * -18}%, 0)`;
+      }
+      lastRenderedScrollTop = scrollTop;
     }
 
-    requestAnimationFrame(tick);
+    if (Math.abs(mx - (reduceMotion ? 0 : mouseX)) > 0.001 ||
+        Math.abs(my - (reduceMotion ? 0 : mouseY)) > 0.001) requestFrameLoop();
   }
 
   /* ================= START ================= */
@@ -460,7 +817,7 @@
   });
   firstReady.then(() => {
     target = current = sceneProgress();
-    requestAnimationFrame(tick);
+    requestFrameLoop();
   });
 })();
 </script>
