@@ -230,7 +230,6 @@
 <script>
 (() => {
   /* ================= CONFIG ================= */
-  const FRAME_FOLDERS = ["frames", "frames1", "frames3", "frames4", "frames5"]; // Append later sequential folders here.
   let frameSources = [];
   let FRAME_COUNT = 0;
   const framePath = i => frameSources[i];
@@ -257,49 +256,20 @@
 
   async function discoverFrames() {
     const projectUrl = new URL(".", document.baseURI);
-    const folders = [];
-    for (const name of FRAME_FOLDERS) {
-      const url = new URL(`${name}/`, projectUrl);
-      const response = await fetch(url, { cache: "no-store" });
-      if (!response.ok) throw new Error(`Could not read ${name}/: HTTP ${response.status}`);
-      folders.push({ name, url, response });
+    const manifestUrl = new URL("frames-manifest.json", projectUrl);
+    const response = await fetch(manifestUrl, { cache: "no-store" });
+    if (!response.ok) throw new Error(`Could not read frames-manifest.json: HTTP ${response.status}`);
+    const manifest = await response.json();
+    if (!Array.isArray(manifest) || manifest.length === 0) {
+      throw new Error("frames-manifest.json must contain a non-empty array of image paths.");
     }
-    if (!folders.length || folders[0].name !== "frames") {
-      throw new Error("The frame sequence must start with frames/.");
-    }
-
-    const entries = [];
-    for (const folder of folders) {
-      const listing = new DOMParser().parseFromString(await folder.response.text(), "text/html");
-      const folderEntries = [...listing.querySelectorAll("a[href]")].flatMap(link => {
-        const href = link.getAttribute("href");
-        if (!href || href.endsWith("/")) return [];
-        const fileUrl = new URL(href, folder.response.url);
-        if (fileUrl.origin !== folder.url.origin ||
-            !fileUrl.pathname.startsWith(folder.url.pathname)) return [];
-
-        const relativePath = fileUrl.pathname.slice(folder.url.pathname.length);
-        if (!relativePath || relativePath.includes("/")) return [];
-        const name = decodeURIComponent(relativePath);
-        if (!/\.(?:avif|gif|jpe?g|png|webp)$/i.test(name)) return [];
-
-        const match = name.match(/(\d+)(?=\.[^.]+$)/);
-        if (!match) throw new Error(`Frame filename has no trailing number: ${folder.name}/${name}`);
-        return [{ folder, name, number: Number(match[1]) }];
-      }).sort((a, b) => a.number - b.number || a.name.localeCompare(b.name));
-
-      if (!folderEntries.length) throw new Error(`No numbered images found in ${folder.name}/.`);
-      folderEntries.forEach((entry, index) => {
-        if (!Number.isSafeInteger(entry.number) || entry.number !== index + 1) {
-          throw new Error(`${folder.name}/ must be numbered consecutively from 1; found ${entry.name}.`);
-        }
-      });
-      entries.push(...folderEntries);
-    }
-
     const cacheBust = Date.now().toString(36);
-    frameSources = entries.map(({ folder, name }) => {
-      const imageUrl = new URL(encodeURIComponent(name), folder.url);
+    frameSources = manifest.map(source => {
+      if (typeof source !== "string") throw new Error("Invalid image path in frames-manifest.json.");
+      const imageUrl = new URL(source, projectUrl);
+      if (imageUrl.origin !== projectUrl.origin || !imageUrl.pathname.startsWith(projectUrl.pathname)) {
+        throw new Error(`Frame path is outside the site directory: ${source}`);
+      }
       imageUrl.searchParams.set("v", cacheBust);
       return imageUrl.href;
     });
@@ -528,7 +498,7 @@
   /* ================= START ================= */
   resize();
   discoverFrames().catch(error => {
-    console.error("Unable to discover animation frames in frames/.", error);
+    console.error("Unable to discover animation frames from frames-manifest.json.", error);
     $("loader").querySelector(".loader-label").textContent = "Unable to load frames";
   });
   firstReady.then(() => {
