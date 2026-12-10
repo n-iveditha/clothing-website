@@ -55,8 +55,6 @@
       radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,.45) 100%);
     pointer-events: none;
   }
-  #fibers { pointer-events: none; }
-
   .copy {
     display: flex; flex-direction: column; justify-content: center;
     padding: 0 8vw;
@@ -178,11 +176,9 @@
     <div class="layer" id="layerFrames"><canvas id="frames"></canvas></div>
     <!-- depth 1: sun glow -->
     <div class="layer sun" id="layerSun"></div>
-    <!-- depth 2: floating cotton fibers -->
-    <canvas class="layer" id="fibers"></canvas>
     <div class="layer vignette"></div>
 
-    <!-- depth 3: copy (fastest) -->
+    <!-- depth 2: copy (fastest) -->
     <div class="layer copy" id="copy1">
       <div class="eyebrow">Harvest · Golden Hour</div>
       <h1 class="headline">Where<br><em>softness</em><br>begins.</h1>
@@ -240,7 +236,6 @@
   /* ================= ELEMENTS ================= */
   const $ = id => document.getElementById(id);
   const scene = $("scene"), canvas = $("frames"), ctx = canvas.getContext("2d");
-  const fibersCv = $("fibers"), fctx = fibersCv.getContext("2d");
   const layerFrames = $("layerFrames"), layerSun = $("layerSun");
   const copy1 = $("copy1"), copy2 = $("copy2"), hint = $("hint"), bar = $("bar");
   const cards = [...document.querySelectorAll(".card")];
@@ -349,12 +344,9 @@
   function resize() {
     DPR = Math.min(window.devicePixelRatio || 1, 2);
     W = innerWidth; H = innerHeight;
-    for (const c of [canvas, fibersCv]) {
-      c.width = Math.round(W * DPR);
-      c.height = Math.round(H * DPR);
-    }
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
     ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-    fctx.setTransform(DPR, 0, 0, DPR, 0, 0);
     ctx.imageSmoothingQuality = "high";
     lastDrawn = -1;
   }
@@ -367,39 +359,8 @@
     ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
   }
 
-  /* ================= FIBERS (foreground particles) ================= */
-  const fibers = Array.from({ length: reduceMotion ? 0 : 46 }, () => spawnFiber(true));
-  function spawnFiber(randomY) {
-    const depth = Math.random();            // 0 = far, 1 = near
-    return {
-      x: Math.random(), y: randomY ? Math.random() : 1.1,
-      r: 1 + depth * 4.5,
-      depth,
-      vy: 0.00025 + depth * 0.0009,
-      sway: Math.random() * Math.PI * 2,
-      alpha: 0.25 + depth * 0.55
-    };
-  }
-  function drawFibers(t, scrollVel, mx, my) {
-    fctx.clearRect(0, 0, W, H);
-    for (const f of fibers) {
-      f.y -= f.vy + scrollVel * (0.4 + f.depth * 1.6);   // scroll pushes near fibers faster
-      f.sway += 0.01 + f.depth * 0.01;
-      if (f.y < -0.1 || f.y > 1.2) Object.assign(f, spawnFiber(false), { y: scrollVel < 0 ? -0.05 : 1.1 });
-      const px = f.x * W + Math.sin(f.sway) * 18 * (0.5 + f.depth) - mx * 40 * f.depth;
-      const py = f.y * H - my * 30 * f.depth;
-      const g = fctx.createRadialGradient(px, py, 0, px, py, f.r * 2.4);
-      g.addColorStop(0, `rgba(255,250,240,${f.alpha})`);
-      g.addColorStop(1, "rgba(255,250,240,0)");
-      fctx.fillStyle = g;
-      fctx.beginPath();
-      fctx.arc(px, py, f.r * 2.4, 0, Math.PI * 2);
-      fctx.fill();
-    }
-  }
-
   /* ================= INPUT ================= */
-  let target = 0, current = 0, lastCurrent = 0;
+  let target = 0, current = 0;
   let mouseX = 0, mouseY = 0, mx = 0, my = 0;
 
   function sceneProgress() {
@@ -429,11 +390,10 @@
 
   /* ================= MAIN LOOP ================= */
   let lastDrawn = -1;
-  function tick(t) {
+  function tick() {
     // Smooth (inertial) scroll progress
     current = reduceMotion ? target : lerp(current, target, SMOOTH);
     if (Math.abs(target - current) < 0.0001) current = target;
-    const vel = current - lastCurrent; lastCurrent = current;
     mx = lerp(mx, reduceMotion ? 0 : mouseX, MOUSE_SMOOTH);
     my = lerp(my, reduceMotion ? 0 : mouseY, MOUSE_SMOOTH);
 
@@ -470,10 +430,7 @@
 
     bar.style.height = (p * 100) + "%";
 
-    // ---- 3. Foreground fibers ----
-    if (!reduceMotion) drawFibers(t, vel * 3, mx, my);
-
-    // ---- 4. Gallery cards: element + inner-image parallax ----
+    // ---- 3. Gallery cards: element + inner-image parallax ----
     for (const card of cards) {
       const r = card.getBoundingClientRect();
       const top = r.top - (card._ty || 0);                   // position without our own offset
@@ -485,7 +442,7 @@
       img.style.transform = `translate3d(0, ${center * parseFloat(img.dataset.depth) * -100}%, 0) scale(1.05)`;
     }
 
-    // ---- 5. Outro background ----
+    // ---- 4. Outro background ----
     const or = outro.getBoundingClientRect();
     if (or.top < H && or.bottom > 0) {
       const o = (or.top + or.height / 2 - H / 2) / H;
@@ -502,7 +459,7 @@
     $("loader").querySelector(".loader-label").textContent = "Unable to load frames";
   });
   firstReady.then(() => {
-    target = current = lastCurrent = sceneProgress();
+    target = current = sceneProgress();
     requestAnimationFrame(tick);
   });
 })();
