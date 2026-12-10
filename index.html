@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Golden Fields — Parallax</title>
+<style>
+  :root {
+    --ink: #2b2118;
+    --cream: #fbf5ea;
+    --gold: #f2c26b;
+    --leaf: #3f5a2a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { background: #1a140e; }
+  body {
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+    color: var(--cream);
+    background: #1a140e;
+    overflow-x: hidden;
+  }
+
+  /* ---------- Loader ---------- */
+  .loader {
+    position: fixed; inset: 0; z-index: 50;
+    display: grid; place-items: center;
+    background: #1a140e;
+    transition: opacity .8s ease, visibility .8s ease;
+  }
+  .loader.done { opacity: 0; visibility: hidden; }
+  .loader-inner { width: min(320px, 70vw); text-align: center; }
+  .loader-label { font-size: 12px; letter-spacing: .3em; text-transform: uppercase; opacity: .7; margin-bottom: 14px; }
+  .loader-bar { height: 2px; background: rgba(255,255,255,.12); overflow: hidden; border-radius: 2px; }
+  .loader-fill { height: 100%; width: 0; background: var(--gold); transition: width .2s ease; }
+
+  /* ---------- Hero scroll scene ---------- */
+  .scene { position: relative; height: 500vh; }
+  .stage {
+    position: sticky; top: 0;
+    height: 100vh; height: 100svh;
+    overflow: hidden;
+  }
+  .layer { position: absolute; inset: 0; will-change: transform, opacity; }
+
+  #frames { width: 100%; height: 100%; display: block; }
+
+  .sun {
+    background: radial-gradient(circle at 78% 18%, rgba(255,214,140,.55), rgba(255,190,90,.18) 22%, transparent 48%);
+    mix-blend-mode: screen;
+    pointer-events: none;
+  }
+  .vignette {
+    background:
+      linear-gradient(to bottom, rgba(26,20,14,.55) 0%, transparent 30%, transparent 60%, rgba(26,20,14,.85) 100%),
+      radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,.45) 100%);
+    pointer-events: none;
+  }
+  #fibers { pointer-events: none; }
+
+  .copy {
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 0 8vw;
+    pointer-events: none;
+  }
+  .eyebrow {
+    font-size: 13px; letter-spacing: .35em; text-transform: uppercase;
+    color: var(--gold); margin-bottom: 18px;
+  }
+  .headline {
+    font-family: Georgia, "Times New Roman", serif;
+    font-weight: 400;
+    font-size: clamp(44px, 8vw, 128px);
+    line-height: .95;
+    letter-spacing: -.02em;
+    text-shadow: 0 4px 40px rgba(0,0,0,.35);
+  }
+  .headline em { font-style: italic; color: var(--gold); }
+  .sub {
+    max-width: 440px; margin-top: 24px;
+    font-size: clamp(15px, 1.3vw, 18px); line-height: 1.6; opacity: .88;
+  }
+  .copy-2 { align-items: flex-end; text-align: right; opacity: 0; }
+  .copy-2 .headline { font-size: clamp(36px, 6vw, 96px); }
+
+  .scroll-hint {
+    position: absolute; left: 50%; bottom: 32px; transform: translateX(-50%);
+    font-size: 11px; letter-spacing: .3em; text-transform: uppercase; opacity: .8;
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  .scroll-hint span {
+    width: 1px; height: 46px; background: linear-gradient(var(--cream), transparent);
+    animation: drip 1.8s ease-in-out infinite;
+    transform-origin: top;
+  }
+  @keyframes drip { 0% { transform: scaleY(0); } 50% { transform: scaleY(1); } 100% { transform: scaleY(1); opacity: 0; } }
+
+  .progress {
+    position: absolute; right: 28px; top: 50%; transform: translateY(-50%);
+    width: 2px; height: 140px; background: rgba(255,255,255,.18); border-radius: 2px;
+  }
+  .progress i { display: block; width: 100%; height: 0; background: var(--gold); border-radius: 2px; }
+
+  /* ---------- Parallax gallery ---------- */
+  .gallery {
+    position: relative;
+    background: var(--cream); color: var(--ink);
+    padding: 18vh 8vw 22vh;
+  }
+  .gallery h2 {
+    font-family: Georgia, serif; font-weight: 400;
+    font-size: clamp(34px, 5vw, 72px); line-height: 1.05; max-width: 14ch;
+  }
+  .gallery p.lead { max-width: 520px; margin-top: 20px; line-height: 1.7; color: #5b4a3a; }
+  .grid {
+    margin-top: 12vh;
+    display: grid; grid-template-columns: repeat(12, 1fr); gap: 3vw;
+    align-items: start;
+  }
+  .card { position: relative; will-change: transform; }
+  .card:nth-child(1) { grid-column: 1 / span 5; }
+  .card:nth-child(2) { grid-column: 7 / span 6; margin-top: 18vh; }
+  .card:nth-child(3) { grid-column: 3 / span 6; margin-top: 6vh; }
+  .frame {
+    position: relative; overflow: hidden; border-radius: 6px;
+    aspect-ratio: 4 / 5;
+    box-shadow: 0 30px 60px -30px rgba(43,33,24,.45);
+  }
+  .card:nth-child(2) .frame { aspect-ratio: 16 / 10; }
+  .card:nth-child(3) .frame { aspect-ratio: 16 / 9; }
+  .frame img {
+    position: absolute; left: 0; top: -15%;
+    width: 100%; height: 130%;
+    object-fit: cover;
+    will-change: transform;
+  }
+  .card figcaption {
+    margin-top: 14px; font-size: 13px; letter-spacing: .15em; text-transform: uppercase; color: #7a6650;
+  }
+  .card figcaption b { color: var(--ink); font-weight: 600; margin-right: 10px; }
+
+  /* ---------- Outro ---------- */
+  .outro {
+    position: relative; height: 90vh; overflow: hidden;
+    display: grid; place-items: center; text-align: center;
+  }
+  .outro-bg {
+    position: absolute; inset: -20% 0; background-position: center; background-size: cover;
+    background-repeat: no-repeat;
+    will-change: transform;
+  }
+  .outro-bg::after { content: ""; position: absolute; inset: 0; background: rgba(26,20,14,.45); }
+  .outro h3 {
+    position: relative; font-family: Georgia, serif; font-weight: 400;
+    font-size: clamp(36px, 6vw, 90px); line-height: 1;
+  }
+  .outro small { position: relative; display: block; margin-top: 18px; letter-spacing: .3em; text-transform: uppercase; font-size: 12px; opacity: .8; }
+
+  @media (max-width: 760px) {
+    .card:nth-child(n) { grid-column: 1 / -1; margin-top: 0; }
+    .grid { gap: 10vh; }
+    .progress { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<div class="loader" id="loader">
+  <div class="loader-inner">
+    <div class="loader-label">Loading frames <span id="loadPct">0%</span></div>
+    <div class="loader-bar"><div class="loader-fill" id="loadFill"></div></div>
+  </div>
+</div>
+
+<!-- ===== Scroll-driven parallax scene ===== -->
+<section class="scene" id="scene">
+  <div class="stage">
+    <!-- depth 0: the image sequence (slowest) -->
+    <div class="layer" id="layerFrames"><canvas id="frames"></canvas></div>
+    <!-- depth 1: sun glow -->
+    <div class="layer sun" id="layerSun"></div>
+    <!-- depth 2: floating cotton fibers -->
+    <canvas class="layer" id="fibers"></canvas>
+    <div class="layer vignette"></div>
+
+    <!-- depth 3: copy (fastest) -->
+    <div class="layer copy" id="copy1">
+      <div class="eyebrow">Harvest · Golden Hour</div>
+      <h1 class="headline">Where<br><em>softness</em><br>begins.</h1>
+      <p class="sub">Scroll to walk through the field — every frame is drawn live from the image sequence.</p>
+    </div>
+    <div class="layer copy copy-2" id="copy2">
+      <div class="eyebrow">Grown in sunlight</div>
+      <h2 class="headline">Picked at the<br><em>perfect</em> moment.</h2>
+    </div>
+
+    <div class="scroll-hint" id="hint">Scroll<span></span></div>
+    <div class="progress"><i id="bar"></i></div>
+  </div>
+</section>
+
+<!-- ===== Parallax gallery ===== -->
+<section class="gallery">
+  <h2>Rows of light, one boll at a time.</h2>
+  <p class="lead">Each image below moves at its own speed inside its frame, so the page feels layered as you scroll.</p>
+
+  <div class="grid">
+    <figure class="card" data-speed="0.10">
+      <div class="frame"><img data-frame-position="0.25" data-depth="0.18" alt="Cotton boll close-up" style="object-position: 35% 50%;"></div>
+      <figcaption><b>01</b>The boll</figcaption>
+    </figure>
+    <figure class="card" data-speed="-0.06">
+      <div class="frame"><img data-frame-position="0.58" data-depth="0.22" alt="Field at sunset" style="object-position: 80% 30%;"></div>
+      <figcaption><b>02</b>The horizon</figcaption>
+    </figure>
+    <figure class="card" data-speed="0.04">
+      <div class="frame"><img data-frame-position="0.92" data-depth="0.15" alt="Rows of cotton plants" style="object-position: 50% 80%;"></div>
+      <figcaption><b>03</b>The rows</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="outro" id="outro">
+  <div class="outro-bg" id="outroBg"></div>
+  <div>
+    <h3>Pure. Natural. Golden.</h3>
+    <small>End of the field</small>
+  </div>
+</section>
+
+<script>
+(() => {
+  /* ================= CONFIG ================= */
+  const FRAME_FOLDERS = ["frames", "frames1", "frames3", "frames4", "frames5"]; // Append later sequential folders here.
+  let frameSources = [];
+  let FRAME_COUNT = 0;
+  const framePath = i => frameSources[i];
+  const SMOOTH = 0.085;        // lower = silkier / more lag (0.05–0.2)
+  const MOUSE_SMOOTH = 0.06;
+  const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  /* ================= ELEMENTS ================= */
+  const $ = id => document.getElementById(id);
+  const scene = $("scene"), canvas = $("frames"), ctx = canvas.getContext("2d");
+  const fibersCv = $("fibers"), fctx = fibersCv.getContext("2d");
+  const layerFrames = $("layerFrames"), layerSun = $("layerSun");
+  const copy1 = $("copy1"), copy2 = $("copy2"), hint = $("hint"), bar = $("bar");
+  const cards = [...document.querySelectorAll(".card")];
+  const outro = $("outro"), outroBg = $("outroBg");
+
+  /* ================= PRELOAD ================= */
+  const MAX_CONCURRENT_LOADS = 8;
+  let images = [];
+  let loadQueue = [];
+  let settled = 0, activeLoads = 0, priorityFrame = 0, scrollDirection = 1;
+  let resolveFirstReady;
+  const firstReady = new Promise(res => { resolveFirstReady = res; });
+
+  async function discoverFrames() {
+    const projectUrl = new URL(".", document.baseURI);
+    const folders = [];
+    for (const name of FRAME_FOLDERS) {
+      const url = new URL(`${name}/`, projectUrl);
+      const response = await fetch(url, { cache: "no-store" });
+      if (!response.ok) throw new Error(`Could not read ${name}/: HTTP ${response.status}`);
+      folders.push({ name, url, response });
+    }
+    if (!folders.length || folders[0].name !== "frames") {
+      throw new Error("The frame sequence must start with frames/.");
+    }
+
+    const entries = [];
+    for (const folder of folders) {
+      const listing = new DOMParser().parseFromString(await folder.response.text(), "text/html");
+      const folderEntries = [...listing.querySelectorAll("a[href]")].flatMap(link => {
+        const href = link.getAttribute("href");
+        if (!href || href.endsWith("/")) return [];
+        const fileUrl = new URL(href, folder.response.url);
+        if (fileUrl.origin !== folder.url.origin ||
+            !fileUrl.pathname.startsWith(folder.url.pathname)) return [];
+
+        const relativePath = fileUrl.pathname.slice(folder.url.pathname.length);
+        if (!relativePath || relativePath.includes("/")) return [];
+        const name = decodeURIComponent(relativePath);
+        if (!/\.(?:avif|gif|jpe?g|png|webp)$/i.test(name)) return [];
+
+        const match = name.match(/(\d+)(?=\.[^.]+$)/);
+        if (!match) throw new Error(`Frame filename has no trailing number: ${folder.name}/${name}`);
+        return [{ folder, name, number: Number(match[1]) }];
+      }).sort((a, b) => a.number - b.number || a.name.localeCompare(b.name));
+
+      if (!folderEntries.length) throw new Error(`No numbered images found in ${folder.name}/.`);
+      folderEntries.forEach((entry, index) => {
+        if (!Number.isSafeInteger(entry.number) || entry.number !== index + 1) {
+          throw new Error(`${folder.name}/ must be numbered consecutively from 1; found ${entry.name}.`);
+        }
+      });
+      entries.push(...folderEntries);
+    }
+
+    const cacheBust = Date.now().toString(36);
+    frameSources = entries.map(({ folder, name }) => {
+      const imageUrl = new URL(encodeURIComponent(name), folder.url);
+      imageUrl.searchParams.set("v", cacheBust);
+      return imageUrl.href;
+    });
+    FRAME_COUNT = frameSources.length;
+    images = Array.from({ length: FRAME_COUNT }, () => new Image());
+    loadQueue = Array.from({ length: FRAME_COUNT }, (_, index) => index);
+    settled = 0;
+    activeLoads = 0;
+    priorityFrame = 0;
+    scrollDirection = 1;
+
+    for (const image of document.querySelectorAll(".card img[data-frame-position]")) {
+      const position = Math.min(1, Math.max(0, Number(image.dataset.framePosition)));
+      image.src = framePath(Math.round(position * (FRAME_COUNT - 1)));
+    }
+    outroBg.style.backgroundImage = `url("${framePath(FRAME_COUNT - 1)}")`;
+
+    pumpFrameQueue();
+    setTimeout(() => $("loader").classList.add("done"), 4000);
+  }
+
+  function updateLoadProgress() {
+    const pct = Math.round((settled / FRAME_COUNT) * 100);
+    $("loadPct").textContent = pct + "%";
+    $("loadFill").style.width = pct + "%";
+    if (settled === FRAME_COUNT) $("loader").classList.add("done");
+  }
+
+  function pumpFrameQueue() {
+    loadQueue.sort((a, b) =>
+      Math.abs(a - priorityFrame) - Math.abs(b - priorityFrame) ||
+      (a - b) * scrollDirection
+    );
+    while (activeLoads < MAX_CONCURRENT_LOADS && loadQueue.length) {
+      const index = loadQueue.shift();
+      const img = images[index];
+      activeLoads++;
+      img.decoding = "async";
+      img.onload = () => {
+        activeLoads--;
+        settled++;
+        if (index === 0) resolveFirstReady();
+        updateLoadProgress();
+        pumpFrameQueue();
+      };
+      img.onerror = () => {
+        activeLoads--;
+        settled++;
+        console.error(`Unable to load animation frame: ${framePath(index)}`);
+        if (index === 0) resolveFirstReady();
+        updateLoadProgress();
+        pumpFrameQueue();
+      };
+      img.src = framePath(index);
+    }
+  }
+
+  function prioritizeFrame(index) {
+    if (index === priorityFrame) return;
+    scrollDirection = index > priorityFrame ? 1 : -1;
+    priorityFrame = index;
+    pumpFrameQueue();
+  }
+
+  // Nearest frame that has finished loading (so scrubbing never shows a blank)
+  function nearestLoaded(i) {
+    for (let d = 0; d < FRAME_COUNT; d++) {
+      const a = images[i - d], b = images[i + d];
+      if (a && a.complete && a.naturalWidth) return a;
+      if (b && b.complete && b.naturalWidth) return b;
+    }
+    return null;
+  }
+
+  /* ================= CANVAS SIZING ================= */
+  let W = 0, H = 0, DPR = 1;
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    for (const c of [canvas, fibersCv]) {
+      c.width = Math.round(W * DPR);
+      c.height = Math.round(H * DPR);
+    }
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    fctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.imageSmoothingQuality = "high";
+    lastDrawn = -1;
+  }
+
+  // object-fit: cover
+  function drawCover(img) {
+    const ir = img.naturalWidth / img.naturalHeight, cr = W / H;
+    let dw, dh;
+    if (ir > cr) { dh = H; dw = H * ir; } else { dw = W; dh = W / ir; }
+    ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  }
+
+  /* ================= FIBERS (foreground particles) ================= */
+  const fibers = Array.from({ length: reduceMotion ? 0 : 46 }, () => spawnFiber(true));
+  function spawnFiber(randomY) {
+    const depth = Math.random();            // 0 = far, 1 = near
+    return {
+      x: Math.random(), y: randomY ? Math.random() : 1.1,
+      r: 1 + depth * 4.5,
+      depth,
+      vy: 0.00025 + depth * 0.0009,
+      sway: Math.random() * Math.PI * 2,
+      alpha: 0.25 + depth * 0.55
+    };
+  }
+  function drawFibers(t, scrollVel, mx, my) {
+    fctx.clearRect(0, 0, W, H);
+    for (const f of fibers) {
+      f.y -= f.vy + scrollVel * (0.4 + f.depth * 1.6);   // scroll pushes near fibers faster
+      f.sway += 0.01 + f.depth * 0.01;
+      if (f.y < -0.1 || f.y > 1.2) Object.assign(f, spawnFiber(false), { y: scrollVel < 0 ? -0.05 : 1.1 });
+      const px = f.x * W + Math.sin(f.sway) * 18 * (0.5 + f.depth) - mx * 40 * f.depth;
+      const py = f.y * H - my * 30 * f.depth;
+      const g = fctx.createRadialGradient(px, py, 0, px, py, f.r * 2.4);
+      g.addColorStop(0, `rgba(255,250,240,${f.alpha})`);
+      g.addColorStop(1, "rgba(255,250,240,0)");
+      fctx.fillStyle = g;
+      fctx.beginPath();
+      fctx.arc(px, py, f.r * 2.4, 0, Math.PI * 2);
+      fctx.fill();
+    }
+  }
+
+  /* ================= INPUT ================= */
+  let target = 0, current = 0, lastCurrent = 0;
+  let mouseX = 0, mouseY = 0, mx = 0, my = 0;
+
+  function sceneProgress() {
+    const r = scene.getBoundingClientRect();
+    const total = r.height - innerHeight;
+    return Math.min(1, Math.max(0, -r.top / total));
+  }
+  addEventListener("scroll", () => {
+    target = sceneProgress();
+    if (FRAME_COUNT) prioritizeFrame(Math.round(target * (FRAME_COUNT - 1)));
+  }, { passive: true });
+  addEventListener("pointermove", e => {
+    mouseX = (e.clientX / innerWidth) * 2 - 1;
+    mouseY = (e.clientY / innerHeight) * 2 - 1;
+  }, { passive: true });
+  addEventListener("resize", () => {
+    resize();
+    target = sceneProgress();
+    if (FRAME_COUNT) prioritizeFrame(Math.round(target * (FRAME_COUNT - 1)));
+  });
+
+  /* ================= HELPERS ================= */
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const clamp01 = v => Math.min(1, Math.max(0, v));
+  const range = (v, a, b) => clamp01((v - a) / (b - a));      // map v in [a,b] -> [0,1]
+  const ease = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+
+  /* ================= MAIN LOOP ================= */
+  let lastDrawn = -1;
+  function tick(t) {
+    // Smooth (inertial) scroll progress
+    current = reduceMotion ? target : lerp(current, target, SMOOTH);
+    if (Math.abs(target - current) < 0.0001) current = target;
+    const vel = current - lastCurrent; lastCurrent = current;
+    mx = lerp(mx, reduceMotion ? 0 : mouseX, MOUSE_SMOOTH);
+    my = lerp(my, reduceMotion ? 0 : mouseY, MOUSE_SMOOTH);
+
+    const p = current;
+
+    // ---- 1. Image sequence: frame from progress ----
+    const idx = Math.min(FRAME_COUNT - 1, Math.round(p * (FRAME_COUNT - 1)));
+    if (idx !== lastDrawn) {
+      const img = nearestLoaded(idx);
+      if (img) { drawCover(img); if (img === images[idx]) lastDrawn = idx; }
+    }
+
+    // ---- 2. Parallax layers (each depth moves a different amount) ----
+    // Background frames: slow push-in + gentle drift + small mouse offset
+    const zoom = 1.06 + ease(p) * 0.22;
+    layerFrames.style.transform =
+      `translate3d(${-mx * 14}px, ${p * -40 - my * 10}px, 0) scale(${zoom})`;
+
+    // Sun glow: medium depth
+    layerSun.style.transform = `translate3d(${-mx * 30}px, ${p * -140 - my * 20}px, 0)`;
+    layerSun.style.opacity = 1 - range(p, .6, 1) * .6;
+
+    // Copy 1: fastest layer, rises and fades out
+    const c1 = range(p, 0, .32);
+    copy1.style.transform = `translate3d(${-mx * 50}px, ${-c1 * H * .55 - my * 30}px, 0)`;
+    copy1.style.opacity = 1 - ease(c1);
+    hint.style.opacity = 1 - range(p, 0, .06);
+
+    // Copy 2: slides up into view in the middle, then away
+    const inP = range(p, .42, .62), outP = range(p, .82, .98);
+    copy2.style.opacity = ease(inP) * (1 - ease(outP));
+    copy2.style.transform =
+      `translate3d(${-mx * 50}px, ${(1 - ease(inP)) * 120 - ease(outP) * 160 - my * 30}px, 0)`;
+
+    bar.style.height = (p * 100) + "%";
+
+    // ---- 3. Foreground fibers ----
+    if (!reduceMotion) drawFibers(t, vel * 3, mx, my);
+
+    // ---- 4. Gallery cards: element + inner-image parallax ----
+    for (const card of cards) {
+      const r = card.getBoundingClientRect();
+      const top = r.top - (card._ty || 0);                   // position without our own offset
+      if (top + r.height < -300 || top > H + 300) continue;
+      const center = (top + r.height / 2 - H / 2) / H;       // ~-1..1 around viewport center
+      card._ty = center * parseFloat(card.dataset.speed) * -H;
+      card.style.transform = `translate3d(0, ${card._ty}px, 0)`;
+      const img = card.querySelector("img");
+      img.style.transform = `translate3d(0, ${center * parseFloat(img.dataset.depth) * -100}%, 0) scale(1.05)`;
+    }
+
+    // ---- 5. Outro background ----
+    const or = outro.getBoundingClientRect();
+    if (or.top < H && or.bottom > 0) {
+      const o = (or.top + or.height / 2 - H / 2) / H;
+      outroBg.style.transform = `translate3d(0, ${o * -18}%, 0)`;
+    }
+
+    requestAnimationFrame(tick);
+  }
+
+  /* ================= START ================= */
+  resize();
+  discoverFrames().catch(error => {
+    console.error("Unable to discover animation frames in frames/.", error);
+    $("loader").querySelector(".loader-label").textContent = "Unable to load frames";
+  });
+  firstReady.then(() => {
+    target = current = lastCurrent = sceneProgress();
+    requestAnimationFrame(tick);
+  });
+})();
+</script>
+</body>
+</html>
